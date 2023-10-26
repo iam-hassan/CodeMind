@@ -744,4 +744,12 @@ export interface ICodeMindAgentEngineService {
 	getSegmentQueueStats(): Promise<unknown>;
 	getGlobalDeveloperPrefs(): Promise<unknown>;
 	setGlobalDeveloperPrefs(prefs: unknown): Promise<void>;
+
+	/**
+	 * Feature 3 (MAPM) integration hook. Hands an approved implementation plan (plus its
+	 * Decision Matrix) to the Project Brain through Part 1's existing ingestion sink. The
+	 * plan is stored as ordinary project knowledge; Feature 1's storage and extraction are
+	 * unchanged.
+	 */
+	storeProjectBrainMemory(request: { cwd?: string; text: string }): Promise<{ ok: boolean; error?: string }>;
 }

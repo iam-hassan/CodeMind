@@ -78,6 +78,7 @@ interface ICodeMindAgentEngineWorkerService {
 	getGlobalDeveloperPrefs(): Promise<unknown>;
 	setGlobalDeveloperPrefs(prefs: unknown): Promise<void>;
 	getTraceHistory(): Promise<any[]>;
+	storeProjectBrainMemory(request: { cwd?: string; text: string }): Promise<{ ok: boolean; error?: string }>;
 }
 
 /**
@@ -452,6 +453,16 @@ class CodeMindAgentEngineService extends Disposable implements ICodeMindAgentEng
 	async setGlobalDeveloperPrefs(prefs: unknown): Promise<void> {
 		const { service: worker } = await this._getWorkerService();
 		return worker.setGlobalDeveloperPrefs(prefs);
+	}
+
+	/**
+	 * Feature 3 (MAPM) integration hook: forward an approved plan to the worker, which owns
+	 * the Project Brain sink. The workspace folder is the project signal when the caller
+	 * does not supply one.
+	 */
+	async storeProjectBrainMemory(request: { cwd?: string; text: string }): Promise<{ ok: boolean; error?: string }> {
+		const { service: worker } = await this._getWorkerService();
+		return worker.storeProjectBrainMemory({ ...request, cwd: request.cwd ?? this._workspaceCwd() });
 	}
 }
 

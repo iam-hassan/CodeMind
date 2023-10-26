@@ -254,6 +254,23 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 				},
 			},
 		},
+		// Multi-Agent Planning Mode (Feature 3, Section 5) — consensus settings.
+		'codemind.consensus.threshold': {
+			type: 'number',
+			default: 0.6667,
+			minimum: 0.5,
+			maximum: 1,
+			description: localize('codemind.consensus.threshold', "Agreement fraction required to stop planning rounds. 0.6667 means two thirds, matching the document's n >= 3f+1 and ~66.67% rule."),
+			scope: ConfigurationScope.APPLICATION,
+		},
+		'codemind.consensus.maxRounds': {
+			type: 'number',
+			default: 5,
+			minimum: 1,
+			maximum: 12,
+			description: localize('codemind.consensus.maxRounds', "Maximum number of automatic multi-agent planning rounds."),
+			scope: ConfigurationScope.APPLICATION,
+		},
 	},
 });
 

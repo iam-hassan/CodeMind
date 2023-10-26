@@ -1,650 +1,335 @@
 /*---------------------------------------------------------------------------------------------
- *  LLM Consensus — OpenRouter Service
- *  Ported from LLM_consensus/LLM-Consensus/backend/src/services/openRouterService.ts
+ *  CodeMind — Multi-Agent Planning Mode (MAPM), Section 5
+ *  Provider transport for the planning round.
+ *
+ *  One request is fanned out to every model in the active consensus profile at the same
+ *  time (§5.6 Step 2). Each model is asked for the standardized engineering representation
+ *  of §5.6 Step 3, which the deterministic moderator then compares.
  *--------------------------------------------------------------------------------------------*/
 
-import { LLM_MODELS, OPENROUTER_CONFIG, ModelConfig } from './models.js';
-import { AgentAssignment, PromptStrategy } from './agentRouter.js';
+import { ModelConfig } from './models.js';
+import type { NormalizedResponse, UnifiedImplementationPlan } from './consensusEngine.js';
 
 export interface LLMResponse {
 	modelId: string;
 	displayName: string;
+	/** Readable answer text (the JSON `answer`, or the raw content when parsing failed). */
 	answer: string;
 	reasoning: string;
 	confidence: number;
 	processingTimeMs: number;
-	strategy?: PromptStrategy;
 	relevant?: boolean;
 	error?: string;
-}
-
-export interface ModelCritique {
-	sourceModelId: string;
-	targetModel: string;
-	critique: string;
-	agreementScore: number;
-	contradictions: string[];
-	keyDisagreement?: string;
-	suggestedMiddleGround?: string;
+	/** True when the call was aborted by the per-model timeout. */
+	timedOut?: boolean;
+	/** The parsed JSON object the model returned, when it returned one. */
+	structured?: Record<string, unknown>;
 }
 
 export type LLMRawResponse = LLMResponse;
 
-export interface CritiqueResult {
-	sourceModelId: string;
-	critiques: ModelCritique[];
-	revisedReasoning?: string;
-	revisedConfidence: number;
+export interface PlanCallOptions {
+	/** Per-model abort budget. */
+	timeoutMs?: number;
+	/** Optional grounding document for the relevance gate. */
+	projectContext?: string;
+	/**
+	 * Round ≥ 2: the moderator's focused summary. Only the conflicting decisions are sent,
+	 * never the other models' full responses (§5.6 Step 6).
+	 */
+	focusedSummary?: string;
 }
 
-let openRouterApiKey = OPENROUTER_CONFIG.apiKey;
+const DEFAULT_TIMEOUT_MS = 120_000;
 
-export function setOpenRouterApiKey(key: string) {
-	openRouterApiKey = key;
+// ── Transport ────────────────────────────────────────────────────────────────
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		return await fetch(url, { ...init, signal: controller.signal });
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
-// Lightweight fetch wrapper — now handles both OpenRouter and custom providers (Anthropic/OpenAI wire)
-async function fetchOpenRouter(modelId: string, messages: any[], modelConfig?: ModelConfig) {
-	// If modelConfig is provided (GUI model), use its credentials and endpoint
-	if (modelConfig && modelConfig.baseUrl && modelConfig.apiKey) {
-		const wire = modelConfig.wire || 'openai';
-		if (wire === 'anthropic') {
-			return await fetchAnthropicWire(modelConfig, messages);
-		} else {
-			return await fetchOpenAIWire(modelConfig, messages);
-		}
+async function callModel(model: ModelConfig, messages: Array<{ role: string; content: string }>, timeoutMs: number): Promise<any> {
+	const root = (model.baseUrl ?? '').replace(/\/+$/, '');
+	if (!root || !model.apiKey) {
+		throw new Error(`No endpoint/key configured for ${model.displayName}`);
 	}
+	// Provider base URLs are origins without `/v1` (the engine appends `/v1` itself), so the
+	// planning transport must add it too — otherwise the request hits a redirect/404 and the
+	// browser reports "Failed to fetch". A base URL that already ends in `/v1` is left alone.
+	const baseUrl = /\/v1$/i.test(root) ? root : `${root}/v1`;
 
-	// Otherwise fall back to OpenRouter
-	if (!openRouterApiKey) {
-		throw new Error('OpenRouter API Key not set');
-	}
-
-	const response = await fetch(`${OPENROUTER_CONFIG.baseUrl}/chat/completions`, {
-		method: 'POST',
-		headers: {
-			'Authorization': `Bearer ${openRouterApiKey}`,
-			'HTTP-Referer': OPENROUTER_CONFIG.siteUrl,
-			'X-Title': OPENROUTER_CONFIG.siteName,
-			'Content-Type': 'application/json'
-		},
-		body: JSON.stringify({
-			model: modelId,
-			messages,
-			temperature: 0.7
-		})
-	});
-
-	if (!response.ok) {
-		const errText = await response.text();
-		throw new Error(`OpenRouter API error (${response.status}): ${errText}`);
-	}
-
-	return await response.json();
-}
-
-async function fetchAnthropicWire(modelConfig: ModelConfig, messages: any[]): Promise<any> {
-	const { baseUrl, apiKey, openRouterId } = modelConfig;
-	// Convert OpenAI-style messages to Anthropic format
-	let system = '';
-	const anthropicMessages: any[] = [];
-	for (const msg of messages) {
-		if (msg.role === 'system') {
-			system = msg.content;
-		} else {
-			anthropicMessages.push({ role: msg.role === 'assistant' ? 'assistant' : 'user', content: msg.content });
-		}
-	}
-
-	const response = await fetch(`${baseUrl}/messages`, {
-		method: 'POST',
-		headers: {
-			'x-api-key': apiKey!,
-			'anthropic-version': '2023-06-01',
-			'content-type': 'application/json'
-		},
-		body: JSON.stringify({
-			model: openRouterId,
-			max_tokens: 4096,
-			system,
-			messages: anthropicMessages,
-			temperature: 0.7
-		})
-	});
-
-	if (!response.ok) {
-		const errText = await response.text();
-		throw new Error(`Anthropic API error (${response.status}): ${errText}`);
-	}
-
-	const data = await response.json();
-	// Convert back to OpenAI format for consensus engine
-	return {
-		choices: [{
-			message: {
-				role: 'assistant',
-				content: data.content?.[0]?.text || ''
+	if (model.wire === 'anthropic') {
+		let system = '';
+		const anthropicMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+		for (const message of messages) {
+			if (message.role === 'system') {
+				system = message.content;
+			} else {
+				anthropicMessages.push({ role: message.role === 'assistant' ? 'assistant' : 'user', content: message.content });
 			}
-		}]
-	};
-}
-
-async function fetchOpenAIWire(modelConfig: ModelConfig, messages: any[]): Promise<any> {
-	const { baseUrl, apiKey, openRouterId } = modelConfig;
-	const response = await fetch(`${baseUrl}/chat/completions`, {
-		method: 'POST',
-		headers: {
-			'Authorization': `Bearer ${apiKey}`,
-			'Content-Type': 'application/json'
-		},
-		body: JSON.stringify({
-			model: openRouterId,
-			messages,
-			temperature: 0.7
-		})
-	});
-
-	if (!response.ok) {
-		const errText = await response.text();
-		throw new Error(`Provider API error (${response.status}): ${errText}`);
+		}
+		const response = await fetchWithTimeout(`${baseUrl}/messages`, {
+			method: 'POST',
+			headers: {
+				'x-api-key': model.apiKey,
+				'anthropic-version': '2023-06-01',
+				'content-type': 'application/json',
+			},
+			body: JSON.stringify({
+				model: model.openRouterId,
+				max_tokens: 4096,
+				temperature: 0.4,
+				system,
+				messages: anthropicMessages,
+			}),
+		}, timeoutMs);
+		if (!response.ok) {
+			throw new Error(`Anthropic API error (${response.status}): ${await response.text()}`);
+		}
+		const data: any = await response.json();
+		const content = (data.content ?? [])
+			.map((block: any) => (block?.type === 'text' ? block.text : ''))
+			.join('');
+		return { content };
 	}
 
-	return await response.json();
+	const response = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
+		method: 'POST',
+		headers: {
+			'Authorization': `Bearer ${model.apiKey}`,
+			'Content-Type': 'application/json',
+		},
+		body: JSON.stringify({ model: model.openRouterId, messages, temperature: 0.4 }),
+	}, timeoutMs);
+	if (!response.ok) {
+		throw new Error(`Provider API error (${response.status}): ${await response.text()}`);
+	}
+	const data: any = await response.json();
+	return { content: data.choices?.[0]?.message?.content ?? '' };
 }
 
-function buildSystemPrompt(strategy: PromptStrategy, isCreative = false, projectContext?: string): string {
-	const baseFormat = `Respond ONLY in JSON:
-{
-  "answer": "Your final answer here",
-  "reasoning": "A brief explanation of how you arrived at this answer",
-  "confidence": 0.9,
-  "relevant": true
+// ── Prompts (§5.6 Steps 1-3) ─────────────────────────────────────────────────
+
+const PLANNING_SCHEMA = `{
+  "recommendedArchitecture": "The architecture you recommend, in 2-4 sentences",
+  "technologyStack": ["Name vX.Y", "Name vX.Y"],
+  "folderStructure": "The top-level folders and what each holds",
+  "authenticationStrategy": "How auth is done",
+  "databaseDesign": "Schema/engine/model design",
+  "apiDesign": "Endpoint style, versioning, resource shape",
+  "securityApproach": "Threats and controls",
+  "testingStrategy": "Unit/integration/e2e approach",
+  "deploymentApproach": "Environments, hosting, release process",
+  "complexity": "low | medium | high, with one sentence of justification",
+  "advantages": ["..."],
+  "disadvantages": ["..."],
+  "risks": ["..."],
+  "reasoning": "Why this plan, briefly",
+  "confidence": 0.85
 }`;
 
-	const scopeBlock = projectContext
-		? `
-
-PROJECT SCOPE (MANDATORY):
-This consensus session belongs to the project below. You may ONLY answer questions that are directly about this project, its domain, its features or work that applies to it.
-
-Project context:
-${projectContext}
-
-RULES:
-- If the question is directly about this project or its domain, set "relevant" to true and answer it.
-- If the question is unrelated (generic programming topics, general knowledge, anything outside this project's domain), set "relevant" to false and set "answer" to an empty string.
-- Never answer an irrelevant question, even partially.`
+function buildSystemPrompt(projectContext?: string): string {
+	const scope = projectContext
+		? `\n\nPROJECT CONTEXT (ground your plan in this project):\n${projectContext}`
 		: '';
-
-	const strategyInstructions: Partial<Record<PromptStrategy, string>> = {
-		cot: 'Think step-by-step before answering.',
-		self_consistency: 'Generate multiple possible paths to the answer internally, then select the most consistent one.',
-		react: 'Use a Reason-Act observation loop before providing the final answer.',
-		tot: 'Explore a tree of thoughts. Backtrack if a branch looks unpromising.',
-		pot: 'Solve math problems by writing Python code in your reasoning.',
-		chain_of_verification: 'Answer carefully, then verify your own claims before finalizing.',
-	};
-	const strategyInstruction = strategyInstructions[strategy] ?? 'Answer objectively and concisely.';
-
-	return `You are a validator in a decentralized AI consensus network.
-${strategyInstruction}${scopeBlock}
-${baseFormat}`;
+	return `You are one participant in a multi-model implementation-planning session.
+Produce a concrete, implementable software plan. Do not discuss the other participants.
+Respond with ONE JSON object and nothing else, using exactly these fields:
+${PLANNING_SCHEMA}${scope}`;
 }
 
-async function generateSingleResponse(
-	model: ModelConfig,
-	prompt: string,
-	systemPrompt: string
-): Promise<{ answer: string; reasoning: string; confidence: number }> {
-	const completion = await fetchOpenRouter(model.openRouterId, [
-		{ role: 'system', content: systemPrompt },
-		{ role: 'user', content: prompt }
-	], model);
+function buildUserPrompt(prompt: string, focusedSummary?: string): string {
+	if (!focusedSummary) {
+		return prompt;
+	}
+	return `${prompt}
 
-	const content = completion.choices[0]?.message?.content || '';
-	return parseLLMResponse(content);
+The moderator has identified the following conflicting decisions from the previous round.
+Reconsider ONLY these points, keep every other decision as it was, and return the full
+updated JSON object:
+
+${focusedSummary}`;
 }
 
-export async function generateResponse(
+// ── Response parsing ─────────────────────────────────────────────────────────
+
+function stripFences(content: string): string {
+	const fenced = content.match(/```(?:json)?\s*([\s\S]*?)```/i);
+	return (fenced ? fenced[1] : content).trim();
+}
+
+function parseStructured(content: string): Record<string, unknown> | undefined {
+	try {
+		const text = stripFences(content);
+		const match = text.match(/\{[\s\S]*\}/);
+		const parsed = JSON.parse(match ? match[0] : text);
+		return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+			? parsed as Record<string, unknown>
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function asString(value: unknown): string {
+	return typeof value === 'string' ? value : (value === undefined || value === null ? '' : String(value));
+}
+
+function parseConfidence(value: unknown): number {
+	const n = Number(value);
+	if (!Number.isFinite(n)) { return 0.7; }
+	if (n > 1) { return n <= 100 ? n / 100 : 1; }
+	return n < 0 ? 0 : n;
+}
+
+// ── One model ────────────────────────────────────────────────────────────────
+
+export async function generatePlanResponse(
 	model: ModelConfig,
 	prompt: string,
-	strategy: PromptStrategy = 'cot',
-	isCreative = false,
-	selfConsistencyN = 5,
-	memoryContext?: string,
-	projectContext?: string
+	options: PlanCallOptions = {},
 ): Promise<LLMResponse> {
 	const startTime = Date.now();
-
-	const fullPrompt = memoryContext
-		? `[Context from memory]\n${memoryContext}\n\n[User Question]\n${prompt}`
-		: prompt;
-
+	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 	try {
-		const systemPrompt = buildSystemPrompt(strategy, isCreative, projectContext);
-		let answer: string;
-		let reasoning: string;
-		let confidence: number;
-
-		if (strategy === 'self_consistency') {
-			const samples = await Promise.all(
-				Array.from({ length: selfConsistencyN }, () =>
-					generateSingleResponse(model, fullPrompt, systemPrompt)
-				)
-			);
-
-			const answerCounts = new Map<string, number>();
-			for (const s of samples) {
-				const normalized = s.answer.trim().toLowerCase().slice(0, 100);
-				answerCounts.set(normalized, (answerCounts.get(normalized) || 0) + 1);
-			}
-
-			const [topAnswer] = [...answerCounts.entries()].sort((a, b) => b[1] - a[1]);
-			const winner = samples.find(
-				(s) => s.answer.trim().toLowerCase().startsWith(topAnswer[0].slice(0, 50))
-			) || samples[0];
-
-			answer = winner.answer;
-			reasoning = `Self-Consistency (N=${selfConsistencyN}): majority of ${topAnswer[1]}/${selfConsistencyN} paths agree. ${winner.reasoning}`;
-			confidence = winner.confidence;
-		} else {
-			const raw = await generateSingleResponse(model, fullPrompt, systemPrompt);
-			answer = raw.answer;
-			reasoning = raw.reasoning;
-			confidence = raw.confidence;
-		}
-
+		const completion = await callModel(model, [
+			{ role: 'system', content: buildSystemPrompt(options.projectContext) },
+			{ role: 'user', content: buildUserPrompt(prompt, options.focusedSummary) },
+		], timeoutMs);
+		const content = asString(completion.content);
+		const structured = parseStructured(content);
 		return {
 			modelId: model.id,
 			displayName: model.displayName,
-			answer,
-			reasoning,
-			confidence,
+			answer: structured ? asString(structured.recommendedArchitecture) || content : content,
+			reasoning: structured ? asString(structured.reasoning) : '',
+			confidence: structured ? parseConfidence(structured.confidence) : 0.7,
 			processingTimeMs: Date.now() - startTime,
-			strategy,
+			structured,
 		};
 	} catch (error: any) {
-		console.error(`Error calling ${model.id}:`, error.message);
-		throw new Error(`Model ${model.id} failed: ${error.message}`);
+		const timedOut = error?.name === 'AbortError';
+		return {
+			modelId: model.id,
+			displayName: model.displayName,
+			answer: '',
+			reasoning: '',
+			confidence: 0,
+			processingTimeMs: Date.now() - startTime,
+			error: timedOut ? `Timed out after ${Math.round(timeoutMs / 1000)}s` : String(error?.message ?? error),
+			timedOut,
+		};
 	}
 }
 
-export async function querySelectedModels(
-	userPrompt: string,
-	assignments: AgentAssignment[],
-	memoryContext?: string,
-	isCreative = false,
-	projectContext?: string,
-	onProgress?: (modelId: string, response: LLMRawResponse) => void
-): Promise<LLMRawResponse[]> {
-	const promises = assignments.map(async (assignment) => {
-		try {
-			const response = await generateResponse(
-				assignment.model,
-				userPrompt,
-				assignment.strategy,
-				isCreative,
-				assignment.selfConsistencyN ?? 5,
-				memoryContext,
-				projectContext
-			);
-			if (onProgress) { onProgress(assignment.model.id, response); }
-			return response;
-		} catch (err: any) {
-			const errResponse: LLMRawResponse = {
-				modelId: assignment.model.id,
-				displayName: assignment.model.displayName,
-				answer: 'Error: ' + err.message,
-				reasoning: 'Error generating response.',
-				confidence: 0,
-				processingTimeMs: 0,
-				strategy: assignment.strategy,
-				error: err.message,
-			};
-			if (onProgress) { onProgress(assignment.model.id, errResponse); }
-			return errResponse;
-		}
+/**
+ * Distribute the identical request to every model concurrently (§5.6 Step 2). A failed
+ * or timed-out model comes back as an error response; the caller removes it from later
+ * rounds and keeps the session alive (§5.6 Step 7).
+ */
+export async function queryPlanningModels(
+	models: readonly ModelConfig[],
+	prompt: string,
+	options: PlanCallOptions = {},
+	onProgress?: (modelId: string, response: LLMResponse) => void,
+): Promise<LLMResponse[]> {
+	const promises = models.map(async (model) => {
+		const response = await generatePlanResponse(model, prompt, options);
+		try { onProgress?.(model.id, response); } catch { /* observers must never break a round */ }
+		return response;
 	});
-
 	return Promise.all(promises);
 }
+
+// ── Relevance gate (existing safeguard, kept) ───────────────────────────────
 
 export interface RelevanceCheck {
 	relevant: boolean;
 	reason: string;
 }
 
-/**
- * Pre-consensus gate: asks one model whether the user's question belongs to the
- * open project's domain. When no project context exists the gate is skipped by
- * the caller, and a failed check falls back to allowing the consensus.
- */
 export async function checkRelevance(
 	model: ModelConfig,
 	userPrompt: string,
-	projectContext: string
+	projectContext: string,
+	timeoutMs = 30_000,
 ): Promise<RelevanceCheck> {
-	const systemPrompt = `You decide whether a question is allowed in a consensus session that is strictly scoped to one project.
+	const systemPrompt = `You decide whether a request is allowed in a planning session strictly scoped to one project.
 
 Project context:
 ${projectContext}
 
 Rules:
-- The question is allowed ONLY if it is directly about this project, its domain, its features or work that applies to it.
-- Generic programming questions, general knowledge and any topic outside the project's domain are NOT allowed.
+- Allowed ONLY if the request is directly about this project, its domain, its features or work that applies to it.
+- Generic programming questions and any topic outside the project's domain are NOT allowed.
 
-Respond ONLY in JSON:
-{
-  "relevant": true,
-  "reason": "One short sentence saying why the question is or is not allowed"
-}`;
+Respond ONLY in JSON: { "relevant": true, "reason": "one short sentence" }`;
 
 	try {
-		const completion = await fetchOpenRouter(model.openRouterId, [
+		const completion = await callModel(model, [
 			{ role: 'system', content: systemPrompt },
-			{ role: 'user', content: userPrompt }
-		], model);
-		const content = completion.choices[0]?.message?.content || '';
-
-		// Parse the {relevant, reason} JSON directly. We must not fall back to the raw
-		// model output for `reason` — that would surface the JSON blob to the user. Any
-		// parse failure yields a clean, human sentence instead.
-		let relevant = true;
-		let reason = '';
-		try {
-			const jsonMatch = content.match(/\{[\s\S]*\}/);
-			const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : content);
-			relevant = String(parsed.relevant).toLowerCase() !== 'false';
-			if (typeof parsed.reason === 'string' && parsed.reason.trim()) {
-				reason = parsed.reason.trim();
-			}
-		} catch {
-			// Could not parse — allow the run rather than block on a malformed check.
-			return { relevant: true, reason: '' };
-		}
-
-		if (!reason) {
-			reason = relevant
-				? ''
-				: 'That question is outside what this project covers, so the models did not run.';
-		}
+			{ role: 'user', content: userPrompt },
+		], timeoutMs);
+		const parsed = parseStructured(asString(completion.content));
+		if (!parsed) { return { relevant: true, reason: '' }; }
+		const relevant = String(parsed.relevant).toLowerCase() !== 'false';
+		const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
 		return { relevant, reason };
-	} catch (error: any) {
-		console.error(`[Relevance] check failed for ${model.id}:`, error.message);
+	} catch {
+		// Never block a session on a failed check.
 		return { relevant: true, reason: '' };
 	}
 }
 
-export async function generateCritiques(
-	model: ModelConfig,
-	userPrompt: string,
-	otherResponses: LLMResponse[]
-): Promise<ModelCritique[]> {
-	try {
-		const systemPrompt = `You are a validator peer-reviewing other models. 
-Compare your own logic against the provided answers.
-Detect hallucinations, logic errors, or factual mistakes.
-Output a JSON array of critiques:
-[{
-  "targetModel": "Model Name",
-  "critique": "Your detailed evaluation",
-  "agreementScore": 0.8,
-  "contradictions": ["list any specific points of disagreement"],
-  "keyDisagreement": "One sentence describing what you disagree on",
-  "suggestedMiddleGround": "One sentence of what a consensus answer should say"
-}]`;
+// ── Final output by the main model (§5.8, §5.9) ─────────────────────────────
 
-		const peerData = otherResponses
-			.map((r) => `${r.displayName}: ${r.answer}`)
-			.join('\n\n');
-		const userMsg = `Original Prompt: ${userPrompt}\n\nResponses to critique:\n${peerData}`;
+/**
+ * Ask the main model (Claude) to write the final roadmap from the moderator's
+ * deterministic scaffold. The moderator owns the decisions; this call only turns them
+ * into prose. If it fails the caller falls back to the scaffold's own markdown.
+ */
+export async function synthesizePlan(
+	mainModel: ModelConfig,
+	plan: UnifiedImplementationPlan,
+	normalized: readonly NormalizedResponse[],
+	timeoutMs = 120_000,
+): Promise<string> {
+	const decisions = plan.decisionMatrix.entries.map(entry =>
+		`- ${entry.decision}: ${entry.finalDecision} (${entry.reason})`
+	).join('\n');
+	const responses = normalized.map(response =>
+		`--- ${response.displayName} (confidence ${Math.round(response.confidence * 100)}%) ---\n${response.rawText.slice(0, 2500)}`
+	).join('\n\n');
 
-		const completion = await fetchOpenRouter(model.openRouterId, [
-			{ role: 'system', content: systemPrompt },
-			{ role: 'user', content: userMsg }
-		], model);
+	const systemPrompt = `You are the main planning model. The deterministic moderator has already
+settled every decision below. Write the final Unified Implementation Plan as GitHub-flavoured
+Markdown. Do not re-open settled decisions, do not mention the voting or the other models, and do
+not invent new technology choices. Keep it practical and ordered.`;
+	const userPrompt = `Request:
+${plan.prompt}
 
-		const content = completion.choices[0]?.message?.content || '';
-		const critiques = parseCritiqueResponse(content);
+Settled decisions:
+${decisions}
 
-		return critiques.map((c: any) => ({
-			sourceModelId: model.id,
-			targetModel: c.targetModel,
-			critique: c.critique,
-			agreementScore: c.agreementScore || 0.5,
-			contradictions: c.contradictions || [],
-			keyDisagreement: c.keyDisagreement || '',
-			suggestedMiddleGround: c.suggestedMiddleGround || '',
-		}));
-	} catch (error: any) {
-		console.error(`Critique error for ${model.id}:`, error.message);
-		return [];
+Participant proposals (for detail only):
+${responses}`;
+
+	const completion = await callModel(mainModel, [
+		{ role: 'system', content: systemPrompt },
+		{ role: 'user', content: userPrompt },
+	], timeoutMs);
+	const content = asString(completion.content).trim();
+	if (!content) { throw new Error('Main model returned an empty plan'); }
+	// The model may still wrap the answer in a JSON object; prefer the prose inside.
+	const structured = parseStructured(content);
+	if (structured && typeof (structured as any).plan === 'string') {
+		return String((structured as any).plan);
 	}
-}
-
-export async function generateRevision(
-	model: ModelConfig,
-	userPrompt: string,
-	originalAnswer: string,
-	receivedCritiques: ModelCritique[],
-	middleGrounds: string[]
-): Promise<{ revisedAnswer: string; revisedReasoning: string; revisedConfidence: number }> {
-	const critiqueLines = receivedCritiques
-		.map((c) => `- Validator ${c.sourceModelId} (${Math.round(c.agreementScore * 100)}% agreement): "${c.critique}"`)
-		.join('\n');
-
-	const middleGroundLines = middleGrounds.length > 0
-		? `\nSuggested middle ground positions:\n${middleGrounds.map((m) => `- ${m}`).join('\n')}`
-		: '';
-
-	const systemPrompt = `You are a validator in a decentralized AI consensus network.
-Your original answer was critiqued by other validators. Revise your answer to move toward consensus.
-If a critique correctly identifies a flaw, incorporate that correction.
-Output your revised answer in JSON format:
-{
-  "answer": "Your revised answer",
-  "reasoning": "Brief explanation of what changed and why",
-  "confidence": 0.9
-}`;
-
-	const userMsg = `Original Prompt: ${userPrompt}
-
-Your original answer was: "${originalAnswer}"
-
-Received critiques:
-${critiqueLines}
-${middleGroundLines}
-
-Revise your answer to move toward consensus.`;
-
-	try {
-		const completion = await fetchOpenRouter(model.openRouterId, [
-			{ role: 'system', content: systemPrompt },
-			{ role: 'user', content: userMsg }
-		], model);
-
-		const content = completion.choices[0]?.message?.content || '';
-		const parsed = parseLLMResponse(content);
-
-		return {
-			revisedAnswer: parsed.answer || originalAnswer,
-			revisedReasoning: parsed.reasoning || 'Revised based on peer feedback.',
-			revisedConfidence: parsed.confidence || 0.8,
-		};
-	} catch (error: any) {
-		console.error(`Revision error for ${model.id}:`, error.message);
-		return {
-			revisedAnswer: originalAnswer,
-			revisedReasoning: 'Revision failed, keeping original.',
-			revisedConfidence: 0.5,
-		};
-	}
-}
-
-export interface RevisionResult {
-	modelId: string;
-	revisedAnswer: string;
-	revisedReasoning: string;
-	revisedConfidence: number;
-}
-
-export async function runCritiqueRound(
-	userPrompt: string,
-	currentResponses: LLMRawResponse[],
-	participants: ModelConfig[],
-	onProgress?: (modelId: string, result: CritiqueResult) => void
-): Promise<CritiqueResult[]> {
-	// Resolve against the actual participants, not the built-in catalogue: GUI-curated
-	// models are absent from LLM_MODELS and would otherwise be dropped from every
-	// round after the first, silently shrinking the quorum.
-	const modelsToUse = currentResponses.map(
-		(r) => participants.find((m) => m.id === r.modelId) ?? LLM_MODELS.find((m) => m.id === r.modelId)
-	).filter((m): m is ModelConfig => m !== undefined);
-
-	const promises = modelsToUse.map(async (model) => {
-		try {
-			const otherResponses = currentResponses.filter((r) => r.modelId !== model.id);
-			const critiques = await generateCritiques(model, userPrompt, otherResponses);
-
-			const result: CritiqueResult = {
-				sourceModelId: model.id,
-				critiques,
-				revisedConfidence: 0.8,
-			};
-
-			if (onProgress) { onProgress(model.id, result); }
-			return result;
-		} catch (err: any) {
-			const result: CritiqueResult = {
-				sourceModelId: model.id,
-				critiques: [],
-				revisedConfidence: 0.5,
-			};
-			if (onProgress) { onProgress(model.id, result); }
-			return result;
-		}
-	});
-
-	return Promise.all(promises);
-}
-
-export async function runRevisionRound(
-	userPrompt: string,
-	currentResponses: LLMRawResponse[],
-	allCritiques: CritiqueResult[],
-	middleGrounds: string[],
-	participants: ModelConfig[],
-	onProgress?: (modelId: string, result: RevisionResult) => void
-): Promise<RevisionResult[]> {
-	// Same reason as runCritiqueRound: participants first, catalogue only as a fallback.
-	const modelsToUse = currentResponses.map(
-		(r) => participants.find((m) => m.id === r.modelId) ?? LLM_MODELS.find((m) => m.id === r.modelId)
-	).filter((m): m is ModelConfig => m !== undefined);
-
-	const promises = modelsToUse.map(async (model) => {
-		try {
-			const originalResponse = currentResponses.find((r) => r.modelId === model.id);
-			if (!originalResponse) {
-				const fallback: RevisionResult = {
-					modelId: model.id,
-					revisedAnswer: '',
-					revisedReasoning: 'No original response found.',
-					revisedConfidence: 0.5,
-				};
-				if (onProgress) { onProgress(model.id, fallback); }
-				return fallback;
-			}
-
-			const receivedCritiques: ModelCritique[] = [];
-			for (const cr of allCritiques) {
-				for (const c of cr.critiques) {
-					if (c.targetModel === originalResponse.displayName) {
-						receivedCritiques.push(c);
-					}
-				}
-			}
-
-			const revision = await generateRevision(
-				model,
-				userPrompt,
-				originalResponse.answer,
-				receivedCritiques,
-				middleGrounds
-			);
-
-			const result: RevisionResult = {
-				modelId: model.id,
-				revisedAnswer: revision.revisedAnswer,
-				revisedReasoning: revision.revisedReasoning,
-				revisedConfidence: revision.revisedConfidence,
-			};
-
-			if (onProgress) { onProgress(model.id, result); }
-			return result;
-		} catch (err: any) {
-			const result: RevisionResult = {
-				modelId: model.id,
-				revisedAnswer: currentResponses.find((r) => r.modelId === model.id)?.answer || '',
-				revisedReasoning: 'Revision failed.',
-				revisedConfidence: 0.5,
-			};
-			if (onProgress) { onProgress(model.id, result); }
-			return result;
-		}
-	});
-
-	return Promise.all(promises);
-}
-
-function parseLLMResponse(content: string) {
-	try {
-		const jsonMatch = content.match(/\{[\s\S]*\}/);
-		const jsonStr = jsonMatch ? jsonMatch[0] : content;
-		const parsed = JSON.parse(jsonStr);
-
-		const answer = parsed.answer !== undefined && parsed.answer !== null ? String(parsed.answer) : content;
-		const reasoning = parsed.reasoning !== undefined && parsed.reasoning !== null ? String(parsed.reasoning) : 'No reasoning provided.';
-		let confidence = 0.8;
-		let relevant = true;
-
-		if (parsed.confidence !== undefined && parsed.confidence !== null) {
-			const confNum = Number(parsed.confidence);
-			if (!isNaN(confNum)) {
-				confidence = confNum;
-			}
-		}
-
-		if (parsed.relevant !== undefined && parsed.relevant !== null) {
-			relevant = String(parsed.relevant).toLowerCase() !== 'false';
-		}
-
-		if (confidence > 1) {
-			if (confidence <= 100) {
-				confidence = confidence / 100;
-			} else {
-				confidence = 1.0;
-			}
-		} else if (confidence < 0) {
-			confidence = 0.0;
-		}
-
-		return { answer, reasoning, confidence, relevant };
-	} catch {
-		return {
-			answer: content || '',
-			reasoning: 'No reasoning provided.',
-			confidence: 0.8,
-			relevant: true,
-		};
-	}
-}
-
-function parseCritiqueResponse(content: string) {
-	try {
-		const jsonMatch = content.match(/\[[\s\S]*\]/);
-		const jsonStr = jsonMatch ? jsonMatch[0] : content;
-		return JSON.parse(jsonStr);
-	} catch {
-		return [];
-	}
+	return content;
 }

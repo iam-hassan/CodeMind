@@ -790,6 +790,44 @@ class CodeMindAgentEngineMainService extends Disposable {
 		}
 	}
 
+	/**
+	 * Feature 3 (MAPM) integration hook. Stores an approved implementation plan (and its
+	 * Decision Matrix) through Feature 1's existing ingestion sink. No Part 1 logic is
+	 * changed: this resolves the project id, ensures the project row exists (the FK the
+	 * sink writes against), then calls `PpbSegmentSink.store`, the same path the
+	 * `project_brain` tool's `store` operation uses.
+	 */
+	async storeProjectBrainMemory(request: { cwd?: string; text: string }): Promise<{ ok: boolean; error?: string }> {
+		try {
+			if (!isPpbEnabled()) {
+				return { ok: false, error: 'The Project Brain is disabled (CODEMIND_PPB_ENABLED=0).' };
+			}
+			if (!request || typeof request.text !== 'string' || !request.text.trim()) {
+				return { ok: false, error: 'There is no plan text to store.' };
+			}
+			const idInfo = await getOrCreateProject(request.cwd ?? process.cwd());
+			const projectId = idInfo.projectId;
+			await this._ensurePpbProjectRow(projectId, idInfo.workspaceName ?? projectId);
+			const stack = this._ensurePpbStack();
+			if (!stack) {
+				return { ok: false, error: 'The Project Brain storage stack is unavailable.' };
+			}
+			const config = this._ppbConfig ?? loadPpbConfig();
+			this._ppbConfig = config;
+			const sink = new PpbSegmentSink({
+				write: stack.read,
+				projector: stack.graph,
+				embedder: createEmbeddingClient(config),
+				cache: stack.cache,
+				log: () => { },
+			});
+			await sink.store({ projectId, text: request.text });
+			return { ok: true };
+		} catch (error: any) {
+			return { ok: false, error: String(error?.message ?? error) };
+		}
+	}
+
 	private _toolAdapterRegistry: ToolAdapterRegistry;
 	private _workspaceFolder: string;
 	private _sessionTurnCount: number;

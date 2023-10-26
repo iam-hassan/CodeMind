@@ -36,7 +36,7 @@ export class CodeMindOrchestrationTracePanel extends Disposable {
 	private static readonly MAX_BUFFER = 20;
 
 	private static readonly _onDidChangeState = new Emitter<TracePanelState>();
-	public static readonly onDidChangeState: Event<TracePanelState> = CodeMindOrchestrationTracePanel._onDidChangeState.event;
+	public static readonly onDidChangeState: Event<TracePanelState> = this._onDidChangeState.event;
 
 	public static get isOpen(): boolean { return !!CodeMindOrchestrationTracePanel._instance; }
 	public static get state(): TracePanelState { return { open: !!CodeMindOrchestrationTracePanel._instance }; }
