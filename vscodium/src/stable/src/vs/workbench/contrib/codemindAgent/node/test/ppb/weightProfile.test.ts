@@ -29,12 +29,12 @@ class FakeReadClient {
 	async query(text: string, params: readonly unknown[] = []): Promise<{ rows: Array<Record<string, unknown>> }> {
 		// D55: per-candidate similarity lookup (batched).
 		if (text.includes('owner_id = ANY(')) {
-			const ids = new Set((params[2] ?? []).map(String));
+			const ids = new Set(((params[2] as unknown[]) ?? []).map(String));
 			return { rows: [...this._rows.values()].filter(row => ids.has(String(row.id))).map(row => ({ owner_id: row.id, owner_kind: 'fact', similarity: 0.9 })) };
 		}
 		// D54: batched memory load (`getFacts`).
 		if (text.includes('id = ANY(')) {
-			const ids = (params[1] ?? []).map(String);
+			const ids = ((params[1] as unknown[]) ?? []).map(String);
 			return { rows: ids.map(id => this._rows.get(id)).filter((row): row is Record<string, unknown> => row !== undefined) };
 		}
 		if (text.includes('<=>')) {

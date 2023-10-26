@@ -23,12 +23,12 @@ class FakeReadClient {
 		this.calls.push({ text, params });
 		// D55: per-candidate similarity lookup (batched).
 		if (text.includes('owner_id = ANY(')) {
-			const ids = new Set((params[2] ?? []).map(String));
+			const ids = new Set(((params[2] as unknown[]) ?? []).map(String));
 			return { rows: this._vectorMatches.filter(match => ids.has(String(match.owner_id))) };
 		}
 		// D54: batched memory load (`getFacts`).
 		if (text.includes('id = ANY(')) {
-			const ids = (params[1] ?? []).map(String);
+			const ids = ((params[1] as unknown[]) ?? []).map(String);
 			return { rows: ids.map(id => this._memories.get(id)).filter((record): record is Record<string, unknown> => record !== undefined) };
 		}
 		if (text.includes('<=>')) {

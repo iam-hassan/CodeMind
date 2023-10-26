@@ -28,7 +28,7 @@ class RelationalStore {
 		this.calls.push({ text, params });
 		// D55: per-candidate similarity lookup (batched), scoped by the id list.
 		if (text.includes('owner_id = ANY(')) {
-			const ids = new Set((params[2] ?? []).map(String));
+			const ids = new Set(((params[2] as unknown[]) ?? []).map(String));
 			return {
 				rows: this.embeddings
 					.filter(entry => ids.has(entry.owner_id))
@@ -38,7 +38,7 @@ class RelationalStore {
 		// D54: batched memory load (`getFacts`), scoped by project AND the id list.
 		if (text.includes('id = ANY(')) {
 			const projectId = String(params[0]);
-			const ids = new Set((params[1] ?? []).map(String));
+			const ids = new Set(((params[1] as unknown[]) ?? []).map(String));
 			return { rows: this.memories.filter(memory => memory.project_id === projectId && ids.has(memory.id)) as unknown as Array<Record<string, unknown>> };
 		}
 		if (text.includes('<=>')) {
