@@ -45,7 +45,18 @@ export interface DedupOptions {
 export const DEFAULT_SIMILARITY_THRESHOLD = 0.92;
 
 /** Replacement language suggesting an intentional change of prior knowledge (§8.7, §12.3–§12.5). */
-const REPLACEMENT_PATTERN = /\b(switch|switching|switched|migrat(?:e|ed|ing)|replac(?:e|ed|ing)|chang(?:e|ed|ing)|instead of|no longer|dropped?|mov(?:e|ed|ing)|abandon(?:ed|ing)?|previously|used to|decommission(?:ed)?|retir(?:e|ed)|discontinu(?:e|ed)|superseded|phased out)\b/i;
+const REPLACEMENT_PATTERN = /\b(switch|switching|switched|migrat(?:e|ed|ing)|replac(?:e|ed|ing)|chang(?:e|ed|ing)|instead of|no longer|from now on|dropped?|mov(?:e|ed|ing)|abandon(?:ed|ing)?|previously|used to|decommission(?:ed)?|retir(?:e|ed)|discontinu(?:e|ed)|supersed(?:e|es|ed|ing)|phased out)\b/i;
+
+/**
+ * True when a statement carries explicit replacement language ("instead of", "no longer",
+ * "supersedes", "from now on", ...). The sink uses this on a stored statement's *original* text as
+ * well as on extracted facts: the extractor routinely rephrases and drops the replacement word, so
+ * relying on the extracted content alone lost the signal and a change was merely appended beside the
+ * old fact instead of superseding it.
+ */
+export function hasReplacementLanguage(text: string): boolean {
+	return REPLACEMENT_PATTERN.test(text);
+}
 
 /** Additive language suggesting new detail rather than a change (the "added endpoint" case, §12.3). */
 const ADDITIVE_PATTERN = /\b(add(?:ed|ing)?|also|new(?:ly)?|introduc(?:e|ed|ing)|another)\b/i;

@@ -66,6 +66,12 @@ export interface ConversationSegment {
 		openFiles: string[];
 		workspaceName: string;
 	};
+	/**
+	 * Set when the *original* turn carried explicit replacement language (e.g. a `store` whose text
+	 * says "supersedes ..."), so extracted facts supersede the old knowledge even if the extractor
+	 * rephrased the wording away.
+	 */
+	replace?: boolean;
 }
 
 /**
