@@ -1,5 +1,12 @@
 # CodeMind
 
+![VS Code](https://img.shields.io/badge/VS%20Code-Distribution-007ACC?logo=visualstudiocode&logoColor=white)
+![Electron](https://img.shields.io/badge/Electron-TypeScript-47848F?logo=electron&logoColor=white)
+![Claude Agent SDK](https://img.shields.io/badge/Claude-Agent%20SDK-D97757?logo=anthropic&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/Project%20Brain-pgvector%20%2B%20Neo4j%20%2B%20Redis-4169E1?logo=postgresql&logoColor=white)
+
+> A VS Code distribution with a Claude Code agent panel built into the workbench and a persistent Project Brain.
+
 CodeMind is a VS Code distribution with a Claude Code agent panel built into the
 workbench itself. The panel is not an extension: it is compiled into the editor
 core, lives permanently in the secondary side bar, and talks to Anthropic's
