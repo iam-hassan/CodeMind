@@ -14,7 +14,7 @@
  * through `owner_kind` (documented in docs/ppb/schema.md).
  */
 
-import { PPB_EMBEDDING_DIM, PPB_EMBEDDING_COLUMN_TYPE } from '../../config.js';
+import { PPB_EMBEDDING_COLUMN_TYPE } from '../../config.js';
 
 export const version = '002_embeddings';
 
