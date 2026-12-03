@@ -80,6 +80,22 @@ export function sharesSubject(a: string, b: string): boolean {
 	return contentTokens(a).size > 0 && [...contentTokens(b)].some(token => contentTokens(a).has(token));
 }
 
+/**
+ * How many content words two statements share. One shared word is too weak a signal of "same
+ * subject" for decisions that *archive* knowledge: cross-cutting tokens like "api", "rest" or
+ * "instead" appear in many unrelated facts, so the sink's supersede pass requires at least two.
+ */
+export function sharedContentWordCount(a: string, b: string): number {
+	const right = contentTokens(b);
+	let shared = 0;
+	for (const token of contentTokens(a)) {
+		if (right.has(token)) {
+			shared++;
+		}
+	}
+	return shared;
+}
+
 /** Jaccard similarity over content-word sets — 1 means the same words, 0 means none shared. */
 export function lexicalSimilarity(a: string, b: string): number {
 	const left = contentTokens(a);

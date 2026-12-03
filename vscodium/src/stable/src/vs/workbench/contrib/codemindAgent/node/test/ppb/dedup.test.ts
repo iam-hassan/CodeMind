@@ -13,7 +13,8 @@ import {
 	DEFAULT_SIMILARITY_THRESHOLD,
 	classifyFact,
 	findDedupCandidates,
-	normaliseContent
+	normaliseContent,
+	sharedContentWordCount
 } from '../../ppb/extraction/dedup.js';
 import type { MemoryRecord } from '../../ppb/storage/read.js';
 import type { MemoryCategory } from '../../ppb/ontology.js';
@@ -33,6 +34,31 @@ function memory(id: string, category: MemoryCategory, content: string): MemoryRe
 		accessCount: 0
 	};
 }
+
+/**
+ * Regression for the over-supersede bug: one change must not archive unrelated facts just because
+ * they share a common word like "api" or "rest". The sink's supersede pass requires at least two
+ * shared content words, so these counts encode that boundary.
+ */
+suite('dedup - sharedContentWordCount (over-supersede guard)', () => {
+	const incoming = 'The REST API is documented with Anthropic Claude instead of OpenAI';
+
+	test('the true subject shares two or more content words', () => {
+		assert.ok(sharedContentWordCount(incoming, 'API docs: the REST API is documented with OpenAPI.') >= 2);
+	});
+
+	test('unrelated facts that only share one common word score below two', () => {
+		assert.strictEqual(sharedContentWordCount(incoming, 'Backend: the API is built with Node.js 20, Fastify and TypeScript.'), 1);
+		assert.strictEqual(sharedContentWordCount(incoming, 'File storage: Cloudflare R2 stores assignment uploads through the S3-compatible API.'), 1);
+		assert.strictEqual(sharedContentWordCount(incoming, 'Deployment: the API is deployed as a container on Railway and the web app is hosted on Vercel.'), 1);
+		assert.strictEqual(sharedContentWordCount(incoming, 'API migration: we migrated the API framework from Express to Fastify.'), 1);
+		assert.strictEqual(sharedContentWordCount(incoming, 'GraphQL decision: we rejected GraphQL and use REST because we have a single first-party SPA and one worker, and we wanted plain HTTP caching and logging.'), 1);
+	});
+
+	test('unrelated content scores zero', () => {
+		assert.strictEqual(sharedContentWordCount(incoming, 'Cache and queue: Redis 7 provides caching and the BullMQ job queue.'), 0);
+	});
+});
 
 class FakeReadClient {
 	readonly calls: Array<{ text: string; params?: readonly unknown[] }> = [];

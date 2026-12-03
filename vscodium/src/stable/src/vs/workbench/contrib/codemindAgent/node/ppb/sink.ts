@@ -5,7 +5,7 @@
 
 import type { ConversationSegment, ISegmentSink } from '../orchestration/segmentQueue.js';
 import { StubExtractor } from './extraction/stubExtractor.js';
-import { contentTokens, lexicalSimilarity, normaliseContent } from './extraction/dedup.js';
+import { lexicalSimilarity, normaliseContent, sharedContentWordCount } from './extraction/dedup.js';
 import type { ExtractedFact, Extractor } from './extraction/types.js';
 import type { ConflictReport } from './conflict/detector.js';
 import { projectOutbox, type GraphProjectionTarget } from './graph/projector.js';
@@ -187,10 +187,9 @@ export class PpbSegmentSink implements ISegmentSink {
 				try {
 					const { findConflict } = await import('./conflict/detector.js');
 					const { findFacts } = await import('./storage/read.js');
-					// Distinctive content words only (the shared tokenizer drops generic verbs like
-					// "used"), so a plan change archives only memories about the same subject — not
-					// every fact that happens to share a common word.
-					const words = (text: string): string[] => [...contentTokens(text)];
+					// A plan change archives only memories about the *same subject*. Requiring just one
+					// shared content word was too loose: cross-cutting words like "api" or "rest" appear
+					// in many unrelated facts, so a single change wiped out a whole category.
 					const REPLACE = /\b(instead of|no longer|now builds|now build|switch(?:ed|ing)?|replac(?:e|ed|ing)|chang(?:e|ed|ing)|drop(?:ped|ping)?|migrat(?:e|ed|ing)|not going to|abandon(?:ed|ing)?|previously|used to|decommission(?:ed)?|retir(?:e|ed)|discontinu(?:e|ed)|superseded|phased out)\b/i;
 					const push = (id: string | undefined, content: string): void => {
 						if (id && !superseded.some(entry => entry.id === id)) { superseded.push({ id, reason: `replaced by: ${content}` }); }
@@ -204,10 +203,11 @@ export class PpbSegmentSink implements ISegmentSink {
 							}
 						}
 						if (REPLACE.test(fact.content)) {
-							const fw = words(fact.content);
 							const candidates = await findFacts(this._write, segment.projectId, { category: fact.category, status: 'active' });
 							for (const candidate of candidates) {
-								if (words(candidate.content).some(word => fw.includes(word))) { push(candidate.id, fact.content); }
+								// At least two shared content words: archive the memory this change
+								// supersedes, not every fact that shares a common word.
+								if (sharedContentWordCount(fact.content, candidate.content) >= 2) { push(candidate.id, fact.content); }
 							}
 						}
 					}
