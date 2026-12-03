@@ -24,8 +24,10 @@ function makeSegment(turnId: string): ConversationSegment {
 
 class RecordingExtractor implements Extractor {
 	readonly seen: string[] = [];
+	readonly replaceFlags: Array<boolean | undefined> = [];
 	async extract(segment: ConversationSegment): Promise<ExtractionResult> {
 		this.seen.push(segment.turnId);
+		this.replaceFlags.push(segment.replace);
 		return { segmentId: segment.turnId, facts: [] };
 	}
 }
@@ -59,6 +61,18 @@ suite('PPB sink (spec §21 M2)', () => {
 		const sink = new PpbSegmentSink();
 		sink.scheduleBackfill('projectA', { scope: 'project', changedPaths: [], reason: 'test' });
 		sink.scheduleBackfill('projectA', undefined as any);
+	});
+
+	test('store carries replacement wording through to ingest, so the supersede pass survives rephrasing (§12.3)', async () => {
+		const extractor = new RecordingExtractor();
+		const sink = new PpbSegmentSink({ extractor });
+
+		// Regression: the extractor rephrases "supersedes"/"from now on" away, so the sink must read the
+		// replacement signal from the caller's original text instead of the extracted content.
+		await sink.store({ projectId: 'projectA', text: 'Assignment uploads now go to AWS S3; this supersedes the earlier Cloudflare R2 setup.' });
+		await sink.store({ projectId: 'projectA', text: 'Assignment uploads are stored in an AWS S3 bucket.' });
+
+		assert.deepStrictEqual([...extractor.replaceFlags], [true, false]);
 	});
 
 	test('invalidates the ranked-result cache after a successful persist (IF-12)', async () => {

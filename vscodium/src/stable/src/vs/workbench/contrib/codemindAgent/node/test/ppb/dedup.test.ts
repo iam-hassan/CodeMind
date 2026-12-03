@@ -13,6 +13,7 @@ import {
 	DEFAULT_SIMILARITY_THRESHOLD,
 	classifyFact,
 	findDedupCandidates,
+	hasReplacementLanguage,
 	normaliseContent,
 	sharedContentWordCount
 } from '../../ppb/extraction/dedup.js';
@@ -57,6 +58,29 @@ suite('dedup - sharedContentWordCount (over-supersede guard)', () => {
 
 	test('unrelated content scores zero', () => {
 		assert.strictEqual(sharedContentWordCount(incoming, 'Cache and queue: Redis 7 provides caching and the BullMQ job queue.'), 0);
+	});
+});
+
+/**
+ * Regression for the missed supersede: the direct `store` text said "supersedes", but the extractor
+ * dropped it and the fact was only appended. Every inflection of "supersede" must count as a
+ * replacement signal, as must "from now on".
+ */
+suite('dedup - hasReplacementLanguage', () => {
+	test('recognises every form of supersede', () => {
+		for (const text of ['this supersedes the old setup', 'supersede it', 'was superseded', 'superseding the note']) {
+			assert.strictEqual(hasReplacementLanguage(text), true, text);
+		}
+	});
+
+	test('recognises "from now on" and keeps the established phrase list', () => {
+		assert.strictEqual(hasReplacementLanguage('uploads go to S3 from now on'), true);
+		assert.strictEqual(hasReplacementLanguage('we use X instead of Y'), true);
+		assert.strictEqual(hasReplacementLanguage('we no longer use X'), true);
+	});
+
+	test('plain restatements carry no replacement signal', () => {
+		assert.strictEqual(hasReplacementLanguage('Assignment uploads are stored in an AWS S3 bucket'), false);
 	});
 });
 

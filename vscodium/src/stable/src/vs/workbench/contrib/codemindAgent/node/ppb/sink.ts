@@ -5,7 +5,7 @@
 
 import type { ConversationSegment, ISegmentSink } from '../orchestration/segmentQueue.js';
 import { StubExtractor } from './extraction/stubExtractor.js';
-import { lexicalSimilarity, normaliseContent, sharedContentWordCount } from './extraction/dedup.js';
+import { hasReplacementLanguage, lexicalSimilarity, normaliseContent, sharedContentWordCount } from './extraction/dedup.js';
 import type { ExtractedFact, Extractor } from './extraction/types.js';
 import type { ConflictReport } from './conflict/detector.js';
 import { projectOutbox, type GraphProjectionTarget } from './graph/projector.js';
@@ -187,10 +187,6 @@ export class PpbSegmentSink implements ISegmentSink {
 				try {
 					const { findConflict } = await import('./conflict/detector.js');
 					const { findFacts } = await import('./storage/read.js');
-					// A plan change archives only memories about the *same subject*. Requiring just one
-					// shared content word was too loose: cross-cutting words like "api" or "rest" appear
-					// in many unrelated facts, so a single change wiped out a whole category.
-					const REPLACE = /\b(instead of|no longer|now builds|now build|switch(?:ed|ing)?|replac(?:e|ed|ing)|chang(?:e|ed|ing)|drop(?:ped|ping)?|migrat(?:e|ed|ing)|not going to|abandon(?:ed|ing)?|previously|used to|decommission(?:ed)?|retir(?:e|ed)|discontinu(?:e|ed)|superseded|phased out)\b/i;
 					const push = (id: string | undefined, content: string): void => {
 						if (id && !superseded.some(entry => entry.id === id)) { superseded.push({ id, reason: `replaced by: ${content}` }); }
 					};
@@ -202,7 +198,11 @@ export class PpbSegmentSink implements ISegmentSink {
 								conflicts.push(conflict);
 							}
 						}
-						if (REPLACE.test(fact.content)) {
+						// A plan change archives only memories about the *same subject*. The original turn's
+						// replacement language counts (segment.replace) because the extractor rephrases it
+						// away; at least two shared content words are required because cross-cutting words
+						// like "api" or "rest" appear in many unrelated facts.
+						if (segment.replace || hasReplacementLanguage(fact.content)) {
 							const candidates = await findFacts(this._write, segment.projectId, { category: fact.category, status: 'active' });
 							for (const candidate of candidates) {
 								// At least two shared content words: archive the memory this change
@@ -282,7 +282,10 @@ export class PpbSegmentSink implements ISegmentSink {
 			text: segment.text,
 			intent: segment.intent ?? 'store',
 			timestamp: segment.timestamp ?? Date.now(),
-			editorState: { cwd: '', openFiles: [], workspaceName: '' }
+			editorState: { cwd: '', openFiles: [], workspaceName: '' },
+			// Read replacement language from the caller's original text. The extractor rephrases and
+			// often drops it, so the supersede pass must not depend on the extracted wording.
+			replace: hasReplacementLanguage(segment.text)
 		}]);
 	}
 
