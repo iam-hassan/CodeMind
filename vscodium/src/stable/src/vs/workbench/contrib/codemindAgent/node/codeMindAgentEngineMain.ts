@@ -54,6 +54,7 @@ import { enqueue, getSegmentQueueStats, getSink, setSink } from './orchestration
 import { triggerLearningLoop } from './orchestration/learningLoop.js';
 import { IProjectBrainRetriever, NullRetriever, buildRetrievalRequest, RetrievedFact } from './orchestration/retrievalRequest.js';
 import { formatInjectionBlock } from './orchestration/injectionBlock.js';
+import { isExplicitReversalRequest } from './orchestration/reversalIntent.js';
 import { isPpbEnabled, loadPpbConfig, type PpbConfig } from './ppb/config.js';
 import { PpbSegmentSink, type PpbSinkEvent } from './ppb/sink.js';
 import { PpbExtractor } from './ppb/extraction/validate.js';
@@ -1068,7 +1069,12 @@ class CodeMindAgentEngineMainService extends Disposable {
 						// than trusting the model to notice the contradiction in the context block.
 						try {
 							const stack = this._ppbStack ?? this._ensurePpbStack();
-							if (stack && typeof request.prompt === 'string' && request.prompt.trim()) {
+							// Word overlap with an archived memory is not by itself a reversal request: a
+							// question about the present or the history ("what did we use before the
+							// migration?") shares words with the archived record without asking to go back,
+							// so it must never be gated. Require an explicit reversal phrase in a
+							// non-question message — and skip both queries entirely when it is not one.
+							if (stack && typeof request.prompt === 'string' && request.prompt.trim() && isExplicitReversalRequest(request.prompt)) {
 								const STOP = new Set(['this', 'that', 'with', 'from', 'they', 'them', 'have', 'will', 'must', 'should', 'uses', 'using', 'build', 'built', 'game', 'games', 'project', 'code', 'when', 'then', 'into', 'also', 'more', 'some', 'only', 'very', 'been', 'were', 'does', 'the', 'and', 'for', 'are', 'was', 'our', 'you', 'your', 'want', 'realistic', 'graphics', 'mechanics']);
 								const words = (text: string): string[] => (text.toLowerCase().match(/[a-z]{4,}/g) ?? []).filter(word => !STOP.has(word));
 								const rq = words(request.prompt);
